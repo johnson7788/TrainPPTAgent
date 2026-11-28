@@ -946,7 +946,61 @@ def generate_encryption_key() -> str:
 # MAIN
 # ============================================================================
 
+def _build_allowed_origins(host: str, port: int) -> list:
+    """Default Origin allowlist = the loopback URLs the server is served on.
+    Override with MCP_ALLOWED_ORIGINS (comma-separated)."""
+    env = os.getenv("MCP_ALLOWED_ORIGINS", "").strip()
+    if env:
+        return [o.strip() for o in env.split(",") if o.strip()]
+    return [
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+    ]
+
+
+def main() -> None:
+    import uvicorn
+    from mcp_http_guard import TokenOriginAuthGuard, is_loopback
+
+    # (1) Loopback by default. Binding to a network interface is opt-in.
+    host = os.getenv("MCP_HOST", "127.0.0.1")
+    port = int(os.getenv("MCP_PORT", "8000"))
+    path = os.getenv("MCP_PATH", "/mcp")
+    token = os.getenv("MCP_BEARER_TOKEN", "")
+    allowed_origins = _build_allowed_origins(host, port)
+
+    # (2) Off loopback this server exposes execute_command + whole-drive file
+    #     tools, so an unauthenticated bind is unauthenticated RCE (issue #22).
+    #     Refuse to start without a bearer token rather than fail open.
+    if not is_loopback(host) and not token:
+        raise SystemExit(
+            "Refusing to bind MCP server to a network interface "
+            f"({host}:{port}) without authentication.\n"
+            "This server exposes execute_command and file read/write tools; a "
+            "token-less network bind is unauthenticated remote code execution.\n"
+            "Set MCP_BEARER_TOKEN=<secret> to bind off loopback, or leave "
+            "MCP_HOST unset to serve on 127.0.0.1 only."
+        )
+
+    # Build the Streamable-HTTP ASGI app (tolerate FastMCP version differences).
+    try:
+        app = mcp.http_app(path=path, transport="streamable-http")
+    except TypeError:
+        app = mcp.http_app(path=path)
+
+    # (3) Enforce bearer token (off loopback) + Origin allowlist (even on
+    #     loopback, to defeat DNS-rebinding from a browser page).
+    app = TokenOriginAuthGuard(
+        app,
+        bind_host=host,
+        expected_token=token,
+        allowed_origins=allowed_origins,
+    )
+
+    where = "loopback only" if is_loopback(host) else "NETWORK (token required)"
+    print(f"[mcp] serving on http://{host}:{port}{path}  [{where}]")
+    uvicorn.run(app, host=host, port=port)
+
+
 if __name__ == "__main__":
-    # mcp.run()
-    # stream mode
-    mcp.run(transport="streamable-http", host="0.0.0.0", port=8000, path="/mcp")
+    main()
